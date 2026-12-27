@@ -39,6 +39,7 @@
  * Aug/Sep 2004 Changed to four level page tables (Andi Kleen)
  */
 
+#include <linux/memcomp.h>
 #include <linux/kernel_stat.h>
 #include <linux/mm.h>
 #include <linux/mm_inline.h>
@@ -82,6 +83,9 @@
 #include <linux/vmalloc.h>
 #include <linux/sched/sysctl.h>
 #include <linux/zswap.h>
+#ifdef CONFIG_KSU_SUSFS_SUS_MAP
+#include <linux/susfs_def.h>
+#endif // #ifdef CONFIG_KSU_SUSFS_SUS_MAP
 
 #include <trace/events/kmem.h>
 #include <trace/hooks/mm.h>
@@ -820,6 +824,29 @@ copy_nonpresent_pte(struct mm_struct *dst_mm, struct mm_struct *src_mm,
 			set_pte_at(src_mm, addr, src_pte, pte);
 		}
 		rss[MM_SWAPENTS]++;
+	} else if (is_memcomp_entry(entry)) {
+		/*
+		 * Not -EIO.  That tells copy_pte_range() a swap count needs a
+		 * continuation page, and it answers by calling
+		 * add_swap_count_continuation() on this entry - whose type is
+		 * past MAX_SWAPFILES, so get_swap_device() logs a bad-entry
+		 * error and returns NULL, add_swap_count_continuation()
+		 * returns 0 rather than a failure, and the loop retries the
+		 * same pte for ever, one pr_err() per pass.
+		 *
+		 * A live memcomp pte holds a reference, so a failed lookup
+		 * here should not be possible; say so, and fail the fork
+		 * rather than hang it.
+		 */
+		if (!memcomp_entry_get(swp_offset(entry))) {
+			VM_WARN_ON_ONCE(1);
+			return -EBUSY;
+		}
+		rss[MM_SWAPENTS]++;
+		if (pte_swp_exclusive(orig_pte)) {
+			pte = pte_swp_clear_exclusive(orig_pte);
+			set_pte_at(src_mm, addr, src_pte, pte);
+		}
 	} else if (is_migration_entry(entry)) {
 		folio = pfn_swap_entry_folio(entry);
 
@@ -1654,6 +1681,15 @@ static unsigned long zap_pte_range(struct mmu_gather *tlb,
 			if (bypass)
 				goto skip;
 			free_swap_and_cache_nr(entry, nr);
+		} else if (is_memcomp_entry(entry)) {
+			max_nr = (end - addr) / PAGE_SIZE;
+			nr = memcomp_pte_batch(pte, max_nr);
+			if (!nr)
+				nr = 1;
+			if (!should_zap_cows(details))
+				continue;
+			rss[MM_SWAPENTS] -= nr;
+			memcomp_invalidate_nr(swp_offset(entry), nr);
 		} else if (is_migration_entry(entry)) {
 			folio = pfn_swap_entry_folio(entry);
 			if (!should_zap_folio(details, folio))
@@ -4173,7 +4209,14 @@ vm_fault_t do_swap_page(struct vm_fault *vmf)
 
 	entry = pte_to_swp_entry(vmf->orig_pte);
 	if (unlikely(non_swap_entry(entry))) {
-		if (is_migration_entry(entry)) {
+		if (is_memcomp_entry(entry)) {
+			if (vmf->flags & FAULT_FLAG_VMA_LOCK) {
+				vma_end_read(vma);
+				ret = VM_FAULT_RETRY;
+				goto out;
+			}
+			ret = memcomp_load(vmf, NULL);
+		} else if (is_migration_entry(entry)) {
 			migration_entry_wait(vma->vm_mm, vmf->pmd,
 					     vmf->address);
 		} else if (is_device_exclusive_entry(entry)) {
@@ -6428,8 +6471,18 @@ int __access_remote_vm(struct mm_struct *mm, unsigned long addr, void *buf,
 		int bytes, offset;
 		void *maddr;
 		struct vm_area_struct *vma = NULL;
+#ifdef CONFIG_KSU_SUSFS_SUS_MAP
+		struct page *page = NULL;
+
+		if (vma && vma->vm_file && SUSFS_IS_INODE_SUS_MAP(file_inode(vma->vm_file)))
+			break;
+		
+		page = get_user_page_vma_remote(mm, addr,
+							     gup_flags, &vma);
+#else
 		struct page *page = get_user_page_vma_remote(mm, addr,
 							     gup_flags, &vma);
+#endif // #ifdef CONFIG_KSU_SUSFS_SUS_MAP
 
 		if (IS_ERR_OR_NULL(page)) {
 			/* We might need to expand the stack to access it */

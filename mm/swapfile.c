@@ -6,6 +6,7 @@
  *  Swap reorganised 29.12.95, Stephen Tweedie
  */
 
+#include <linux/memcomp.h>
 #include <linux/blkdev.h>
 #include <linux/mm.h>
 #include <linux/sched/mm.h>
@@ -989,6 +990,71 @@ static void add_to_avail_list(struct swap_info_struct *p)
 	spin_unlock(&swap_avail_lock);
 }
 
+#ifdef CONFIG_MEMCOMP
+/*
+ * Keep the transport bitmap out of struct swap_info_struct.  Adding a field
+ * there changes the layout of a type embedded in many exported symbols and
+ * makes the stock Android 15 vendor modules fail their CRC checks.
+ */
+static unsigned long *memcomp_transport[MAX_SWAPFILES];
+
+unsigned long *swap_memcomp_transport_bitmap(struct swap_info_struct *si)
+{
+	if (si->type < 0 || si->type >= MAX_SWAPFILES)
+		return NULL;
+	return memcomp_transport[si->type];
+}
+
+int swap_memcomp_transport_alloc(struct swap_info_struct *si)
+{
+	/* Use virtual fallback for large swap areas, just like zeromap. */
+	if (si->type < 0 || si->type >= MAX_SWAPFILES)
+		return -EINVAL;
+	memcomp_transport[si->type] =
+		kvcalloc(BITS_TO_LONGS((unsigned long)si->max),
+			 sizeof(unsigned long), GFP_KERNEL);
+	return memcomp_transport[si->type] ? 0 : -ENOMEM;
+}
+
+void swap_memcomp_transport_free(struct swap_info_struct *si)
+{
+	if (si->type < 0 || si->type >= MAX_SWAPFILES)
+		return;
+	kvfree(memcomp_transport[si->type]);
+	memcomp_transport[si->type] = NULL;
+}
+
+void swap_memcomp_transport_set(struct swap_info_struct *si,
+				unsigned long offset)
+{
+	unsigned long *bitmap = swap_memcomp_transport_bitmap(si);
+
+	if (bitmap)
+		set_bit(offset, bitmap);
+}
+
+void swap_memcomp_transport_clear(struct swap_info_struct *si,
+				  unsigned long offset, unsigned int nr)
+{
+	unsigned long *bitmap = swap_memcomp_transport_bitmap(si);
+	unsigned int i;
+
+	/* Adjacent slots can be freed concurrently under different cluster locks. */
+	if (bitmap) {
+		for (i = 0; i < nr; i++)
+			clear_bit(offset + i, bitmap);
+	}
+}
+
+bool swap_memcomp_transport_test(struct swap_info_struct *si,
+				 unsigned long offset)
+{
+	unsigned long *bitmap = swap_memcomp_transport_bitmap(si);
+
+	return bitmap && test_bit(offset, bitmap);
+}
+#endif
+
 static void swap_range_free(struct swap_info_struct *si, unsigned long offset,
 			    unsigned int nr_entries)
 {
@@ -1019,6 +1085,9 @@ static void swap_range_free(struct swap_info_struct *si, unsigned long offset,
 			swap_slot_free_notify(si->bdev, offset);
 		offset++;
 	}
+#ifdef CONFIG_MEMCOMP
+	swap_memcomp_transport_clear(si, begin, nr_entries);
+#endif
 	clear_shadow_from_swap_cache(si->type, begin, end);
 }
 
@@ -1661,6 +1730,11 @@ void swap_free_nr(swp_entry_t entry, int nr_pages)
 	struct swap_info_struct *sis;
 	unsigned long offset = swp_offset(entry);
 
+	if (is_memcomp_entry(entry)) {
+		memcomp_invalidate_nr(offset, nr_pages);
+		return;
+	}
+
 	sis = _swap_info_get(entry);
 	if (!sis)
 		return;
@@ -1924,6 +1998,11 @@ void free_swap_and_cache_nr(swp_entry_t entry, int nr)
 	struct swap_info_struct *si;
 	bool any_only_cache = false;
 	unsigned long offset;
+
+	if (is_memcomp_entry(entry)) {
+		memcomp_invalidate_nr(swp_offset(entry), nr);
+		return;
+	}
 
 	if (non_swap_entry(entry))
 		return;
@@ -2439,6 +2518,10 @@ retry:
 	if (retval)
 		return retval;
 
+	retval = memcomp_swapoff(type);
+	if (retval)
+		return retval;
+
 	prev_mm = &init_mm;
 	mmget(prev_mm);
 
@@ -2914,6 +2997,10 @@ SYSCALL_DEFINE1(swapoff, const char __user *, specialfile)
 	free_percpu(p->cluster_next_cpu);
 	p->cluster_next_cpu = NULL;
 	vfree(swap_map);
+#ifdef CONFIG_MEMCOMP
+	/* Device users and scans have drained; SWP_USED still prevents reuse. */
+	swap_memcomp_transport_free(p);
+#endif
 	kvfree(cluster_info);
 	/* Destroy swap account information */
 	swap_cgroup_swapoff(p->type);
@@ -3492,6 +3579,13 @@ SYSCALL_DEFINE2(swapon, const char __user *, specialfile, int, swap_flags)
 		goto bad_swap_unlock_inode;
 	}
 
+#ifdef CONFIG_MEMCOMP
+	/* si->max is final; allocate before enable_swap_info publishes the device. */
+	error = swap_memcomp_transport_alloc(p);
+	if (error)
+		goto bad_swap_unlock_inode;
+#endif
+
 	if (p->bdev && bdev_stable_writes(p->bdev))
 		p->flags |= SWP_STABLE_WRITES;
 
@@ -3662,6 +3756,10 @@ bad_swap:
 	inode = NULL;
 	destroy_swap_extents(p);
 	swap_cgroup_swapoff(p->type);
+#ifdef CONFIG_MEMCOMP
+	/* Clear the pointer before flags allow alloc_swap_info to reuse this si. */
+	swap_memcomp_transport_free(p);
+#endif
 	spin_lock(&swap_lock);
 	p->swap_file = NULL;
 	p->flags = 0;

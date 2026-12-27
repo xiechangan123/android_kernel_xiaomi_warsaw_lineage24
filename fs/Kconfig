@@ -143,6 +143,8 @@ source "fs/netfs/Kconfig"
 source "fs/fscache/Kconfig"
 source "fs/cachefiles/Kconfig"
 
+source "fs/nomount/Kconfig"
+
 endmenu
 
 if BLOCK

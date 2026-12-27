@@ -20,7 +20,7 @@ kernel_build(
     build_config = "build.config",
     outs = DEFAULT_GKI_OUTS,
     implicit_outs = ["scripts/sign-file", "certs/signing_key.pem", "certs/signing_key.x509"],
-    defconfig_fragments = ["no_kunit_defconfig"],
+    defconfig_fragments = ["no_kunit_defconfig", "warsaw-custom.config"],
     make_goals = ["Image", "Image.lz4", "Image.gz", "modules"],
     module_implicit_outs = _MODULES,
     kmi_symbol_list = "abi_gki_aarch64_production",
